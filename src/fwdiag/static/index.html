@@ -1,0 +1,213 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>六槽滤光轮 · 接班诊断 API</title>
+<style>
+  :root { --bg:#0f1420; --card:#1a2233; --line:#2b3650; --fg:#e8edf7; --muted:#9aa7c2;
+          --ok:#34d399; --bad:#f87171; --warn:#fbbf24; --accent:#60a5fa; }
+  * { box-sizing:border-box; }
+  body { margin:0; font:14px/1.6 -apple-system,"Segoe UI","Noto Sans CJK SC","Microsoft YaHei",sans-serif;
+         background:var(--bg); color:var(--fg); }
+  header { padding:22px 28px; border-bottom:1px solid var(--line);
+           background:linear-gradient(120deg,#16203a,#0f1420); }
+  header h1 { margin:0 0 6px; font-size:20px; }
+  header p { margin:0; color:var(--muted); max-width:980px; }
+  main { padding:22px 28px; max-width:1180px; margin:0 auto; display:grid; gap:18px; }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:12px; padding:18px 20px; }
+  .card h2 { margin:0 0 12px; font-size:16px; }
+  .row { display:flex; flex-wrap:wrap; gap:10px; align-items:center; }
+  button { background:var(--accent); color:#08111f; border:0; border-radius:8px; padding:9px 16px;
+           font-size:14px; font-weight:600; cursor:pointer; }
+  button.secondary { background:#2b3650; color:var(--fg); }
+  button:disabled { opacity:.55; cursor:wait; }
+  select,input { background:#0f1729; color:var(--fg); border:1px solid var(--line);
+                 border-radius:8px; padding:8px 10px; font-size:14px; }
+  table { width:100%; border-collapse:collapse; margin-top:12px; font-variant-numeric:tabular-nums; }
+  th,td { text-align:left; padding:8px 10px; border-bottom:1px solid var(--line); white-space:nowrap; }
+  th { color:var(--muted); font-weight:600; font-size:12px; }
+  td.wrap { white-space:normal; }
+  .pill { padding:2px 10px; border-radius:999px; font-weight:700; font-size:12px; }
+  .pass { background:rgba(52,211,153,.15); color:var(--ok); }
+  .fail { background:rgba(248,113,113,.15); color:var(--bad); }
+  .rot { background:rgba(251,191,36,.15); color:var(--warn); }
+  .lock0 { color:var(--ok); font-weight:700; }
+  .lock130 { color:var(--warn); font-weight:700; }
+  pre { background:#0b1120; border:1px solid var(--line); border-radius:8px; padding:12px;
+        overflow:auto; max-height:420px; font-size:12px; color:#cdd8f0; }
+  .muted { color:var(--muted); font-size:12px; }
+  .grid2 { display:grid; grid-template-columns:1fr 1fr; gap:18px; }
+  @media (max-width:900px){ .grid2 { grid-template-columns:1fr; } }
+  .stat { display:inline-block; background:#0f1729; border:1px solid var(--line); border-radius:10px;
+          padding:8px 14px; margin-right:8px; }
+  .stat b { font-size:18px; }
+  code { background:#0b1120; padding:1px 6px; border-radius:5px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>六槽滤光轮换片 · 接班诊断 API 台架</h1>
+  <p>两任驱动以 <code>PTHREAD_PROCESS_SHARED + PTHREAD_MUTEX_ROBUST</code> 健壮互斥锁交班。
+     每次试验真实拉起 Linux ELF 台架 <code>bin/fwdiag</code>，从 5 号槽向前换一片（目标 0 号），
+     记录接班进程 <code>pthread_mutex_lock</code> 的实际返回值、编码器最终槽号与台架实收指令数。</p>
+</header>
+<main>
+  <section class="card">
+    <h2>① 规范三场景验收（同步 wait：接班等到位再应答）</h2>
+    <div class="row">
+      <label>起始槽 <input id="startSlot" type="number" value="5" min="0" max="5" style="width:80px"></label>
+      <label>运动时长 ms <input id="moveMs" type="number" value="600" min="20" step="50" style="width:110px"></label>
+      <button id="btnAccept">运行 /api/v1/acceptance</button>
+      <button id="btnMatrix" class="secondary">完整矩阵（含证据 JSON）</button>
+      <span id="acceptVerdict" class="muted"></span>
+    </div>
+    <div id="acceptTable"></div>
+  </section>
+
+  <section class="grid2">
+    <div class="card">
+      <h2>② 异步回答：先报转动中，稍后查询终态</h2>
+      <div class="row">
+        <select id="jobScenario">
+          <option value="normal">normal · 正常交班（锁返回 0）</option>
+          <option value="exit-before-command">exit-before-command · 发令前持锁退出（EOWNERDEAD）</option>
+          <option value="exit-after-receive" selected>exit-after-receive · 收令后到位前退出（EOWNERDEAD）</option>
+        </select>
+        <button id="btnJob">创建任务 POST /jobs</button>
+        <button id="btnWait" class="secondary" disabled>长等终态 /wait</button>
+        <button id="btnPoll" class="secondary" disabled>查询 GET /jobs/&lt;id&gt;</button>
+      </div>
+      <p class="muted" id="jobMeta" style="margin-top:10px">尚未创建任务。</p>
+      <div id="jobStats"></div>
+    </div>
+    <div class="card">
+      <h2>③ 原始响应</h2>
+      <pre id="raw">（响应将显示在这里）</pre>
+    </div>
+  </section>
+
+  <section class="card">
+    <h2>API 速查</h2>
+    <p class="muted" style="margin:0">
+      <code>GET /healthz</code> · <code>GET /api/v1/info</code> ·
+      <code>GET /api/v1/acceptance</code> ·
+      <code>GET|POST /api/v1/matrix</code> ·
+      <code>POST /api/v1/trials</code> ·
+      <code>POST /api/v1/jobs</code> ·
+      <code>GET /api/v1/jobs/&lt;id&gt;</code> ·
+      <code>POST /api/v1/jobs/&lt;id&gt;/wait</code>
+    </p>
+  </section>
+</main>
+
+<script>
+const $ = (id) => document.getElementById(id);
+function showRaw(obj){ $('raw').textContent = JSON.stringify(obj, null, 2); }
+function lockCell(v, name){
+  const cls = v === 0 ? 'lock0' : (v === 130 ? 'lock130' : '');
+  return `<span class="${cls}">${v}${name ? ' ('+name+')' : ''}</span>`;
+}
+function renderAcceptance(data){
+  const rows = data.results || [];
+  const verdict = $('acceptVerdict');
+  verdict.innerHTML = data.verdict === 'PASS'
+    ? '<span class="pill pass">验收 PASS · 三次均停 0 号、各收 1 条</span>'
+    : '<span class="pill fail">验收 FAIL</span>';
+  let html = `<table><thead><tr>
+    <th>场景</th><th>接班取锁返回</th><th>期望</th><th>编码器终槽</th><th>台架实收</th><th>判定</th>
+  </tr></thead><tbody>`;
+  for (const r of rows){
+    html += `<tr>
+      <td class="wrap">${r.title_zh}<br><span class="muted">${r.case}</span></td>
+      <td>${lockCell(r.successor_lock_return, r.successor_lock_return_name)}</td>
+      <td>${r.expected_lock_return}</td>
+      <td><b>${r.encoder_final_slot}</b>（期望 ${r.expected_encoder_final_slot}）</td>
+      <td>${r.bench_commands_received}（期望 1）</td>
+      <td>${r.passed ? '<span class="pill pass">PASS</span>' : '<span class="pill fail">FAIL</span>'}</td>
+    </tr>`;
+  }
+  html += '</tbody></table>';
+  $('acceptTable').innerHTML = html;
+}
+async function runAcceptance(){
+  const btn = $('btnAccept'); btn.disabled = true; btn.textContent = '运行中…';
+  try {
+    const p = new URLSearchParams({ start_slot: $('startSlot').value, move_ms: $('moveMs').value });
+    const resp = await fetch('/api/v1/acceptance?' + p.toString());
+    const data = await resp.json();
+    renderAcceptance(data); showRaw(data);
+  } catch(e){ showRaw({error: String(e)}); }
+  finally { btn.disabled = false; btn.textContent = '运行 /api/v1/acceptance'; }
+}
+async function runMatrix(){
+  const btn = $('btnMatrix'); btn.disabled = true; btn.textContent = '运行中…';
+  try {
+    const resp = await fetch('/api/v1/matrix', { method:'POST', headers:{'Content-Type':'application/json'},
+      body: JSON.stringify({ start_slot: Number($('startSlot').value), move_ms: Number($('moveMs').value) }) });
+    const data = await resp.json();
+    showRaw(data);
+    if (data.acceptance) renderAcceptance({results:data.acceptance.rows, verdict:data.acceptance.all_passed?'PASS':'FAIL'});
+  } catch(e){ showRaw({error: String(e)}); }
+  finally { btn.disabled = false; btn.textContent = '完整矩阵（含证据 JSON）'; }
+}
+let currentJob = null;
+function renderJob(j){
+  currentJob = j;
+  $('jobMeta').textContent = `任务 ${j.job_id} · 场景 ${j.scenario} · 状态 ${j.status}`;
+  const init = j.initial || {};
+  const r = j.result || {};
+  const lockV = (r.successor_lock_return ?? init.lock_return);
+  const lockN = (r.lock_return_name ?? init.lock_return_name);
+  const finalSlot = (r.encoder_final_slot ?? '—');
+  const recv = (r.bench_commands_received ?? '—');
+  $('jobStats').innerHTML = `
+    <div style="margin-top:10px">
+      <span class="stat">取锁返回 <b>${lockV ?? '—'}</b> ${lockN||''}</span>
+      <span class="stat">编码器终槽 <b>${finalSlot}</b></span>
+      <span class="stat">台架实收 <b>${recv}</b></span>
+      <span class="stat">判定 ${r.passed === undefined ? '<span class="pill rot">进行中</span>'
+        : (r.passed ? '<span class="pill pass">PASS</span>' : '<span class="pill fail">FAIL</span>')}</span>
+    </div>
+    ${init.reported_phase ? `<p class="muted">接班首报阶段: <b>${init.reported_phase}</b>
+       （决策: ${init.decision}；EOWNERDEAD=${init.eownerdead}，consistent=${init.consistent_called}）</p>` : ''}
+    ${j.poll_trace && j.poll_trace.length ? `<p class="muted">查询轨迹 ${j.poll_trace.length} 帧:
+       ${j.poll_trace.map(t=>`${t.phase}@${t.elapsed_ms}ms/槽${t.encoder_slot}`).join(' → ')}</p>` : ''}
+    ${j.error ? `<pre style="color:var(--bad)">${j.error}</pre>` : ''}`;
+  showRaw(j);
+}
+async function createJob(){
+  const btn = $('btnJob'); btn.disabled = true;
+  try {
+    const resp = await fetch('/api/v1/jobs', { method:'POST', headers:{'Content-Type':'application/json'},
+      body: JSON.stringify({ scenario: $('jobScenario').value, start_slot: Number($('startSlot').value),
+                            move_ms: Number($('moveMs').value) }) });
+    const data = await resp.json();
+    if (!data.ok) { showRaw(data); return; }
+    currentJob = data.job; renderJob(data.job);
+    $('btnWait').disabled = false; $('btnPoll').disabled = false;
+  } catch(e){ showRaw({error: String(e)}); }
+  finally { btn.disabled = false; }
+}
+async function pollJob(){
+  if (!currentJob) return;
+  const resp = await fetch('/api/v1/jobs/' + currentJob.id);
+  const data = await resp.json(); renderJob(data.job);
+}
+async function waitJob(){
+  if (!currentJob) return;
+  const btn = $('btnWait'); btn.disabled = true; btn.textContent = '等待中…';
+  try {
+    const resp = await fetch(`/api/v1/jobs/${currentJob.id}/wait`, { method:'POST',
+      headers:{'Content-Type':'application/json'}, body: JSON.stringify({timeout_ms: 12000}) });
+    const data = await resp.json(); renderJob(data.job);
+  } finally { btn.disabled = false; btn.textContent = '长等终态 /wait'; }
+}
+$('btnAccept').addEventListener('click', runAcceptance);
+$('btnMatrix').addEventListener('click', runMatrix);
+$('btnJob').addEventListener('click', createJob);
+$('btnPoll').addEventListener('click', pollJob);
+$('btnWait').addEventListener('click', waitJob);
+</script>
+</body>
+</html>

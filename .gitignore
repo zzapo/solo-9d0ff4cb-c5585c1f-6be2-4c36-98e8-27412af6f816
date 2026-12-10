@@ -1,0 +1,7 @@
+__pycache__/
+*.py[cod]
+.pytest_cache/
+*.log
+/tmp/
+# 本地编译产物 (Docker 构建时在镜像内重新编译; 本地 make build 仍会生成)
+/bin/fwdiag

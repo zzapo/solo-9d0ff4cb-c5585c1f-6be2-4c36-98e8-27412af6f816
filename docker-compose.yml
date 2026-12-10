@@ -1,0 +1,21 @@
+# FW 六槽滤光轮换片 · 接班诊断服务
+# 启动: docker compose up --build
+# 验收: curl http://localhost:8080/api/v1/acceptance
+#
+# 宿主端口可用环境变量覆盖 (例如 FWDIA_HOST_PORT_8080=18080)。
+services:
+  fw-handover-diagnostic:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: fw-handover-diagnostic:1.0
+    container_name: fw-handover-diagnostic
+    ports:
+      - "${FWDIA_HOST_PORT_8000:-8000}:8000"
+      - "${FWDIA_HOST_PORT_8080:-8080}:8080"
+    environment:
+      FWDIA_HOST: "0.0.0.0"
+      FWDIA_PORTS: "8000,8080"
+    # 每次试验在 /dev/shm 创建 ~1KB 共享状态并在结束后 unlink; 显式给 64m
+    shm_size: "64m"
+    restart: unless-stopped
