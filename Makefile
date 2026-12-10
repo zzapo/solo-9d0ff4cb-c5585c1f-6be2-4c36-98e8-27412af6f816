@@ -11,7 +11,7 @@ SRC      := c/fwdiag.c
 
 PYTHON   ?= python3
 
-.PHONY: all build clean check test run api verify
+.PHONY: all build clean check check-sampling test run api verify
 
 all: build
 
@@ -26,6 +26,10 @@ $(BIN): $(SRC)
 # 直接跑三场景验收矩阵 (不启动 HTTP 服务)
 check: $(BIN)
 	$(PYTHON) scripts/check_matrix.py --start-slot 5 --move-ms 250
+
+# 采光/换片争用规范三连 (读优先 400 / 封口 400 / 封口 120)
+check-sampling: $(BIN)
+	$(PYTHON) scripts/check_sampling.py
 
 # Python 集成测试 (会真实拉起 ELF 进程)
 test: $(BIN)

@@ -1,5 +1,14 @@
 # 六槽滤光轮换片 · 接班诊断 API（含 Linux ELF 台架样例）
 
+本仓库包含两组彼此独立的诊断：
+
+1. **接班诊断（原有，接口照旧）**：两任驱动交班时的健壮互斥锁返回值、终槽与实收数。
+2. **采光换片争用（新增）**：多路探头同槽采光与换片驱动的 POSIX 读写锁争用。
+
+---
+
+# 一、接班诊断（原有）
+
 六槽滤光轮（槽号 0–5）在“从 5 号向前换一片”时驱动中断，编码器仍指原槽 5。
 标定员担心：**若补发进位指令，会不会跳过目标滤片 0？**
 
@@ -50,21 +59,24 @@
 .
 ├── Dockerfile              # 多阶段: gcc 编译 ELF -> python:3.11-slim 运行 API
 ├── docker-compose.yml      # docker compose up --build (宿主 8000/8080)
-├── Makefile                # make build / check / test / verify / run
+├── Makefile                # make build / check / check-sampling / test / verify / run
 ├── run_server.py           # API 入口 (把 src/ 加入 path)
 ├── c/
 │   └── fwdiag.c            # ELF 台架样例源码 (单文件多子命令, -pthread)
 ├── bin/
 │   └── fwdiag              # 编译产物: 真实 Linux ELF x86-64 (make build 生成)
 ├── src/fwdiag/
-│   ├── runner.py           # 试验编排: 拉起 init/bench/old/new/status 进程
+│   ├── runner.py           # 交班试验编排: 拉起 init/bench/old/new/status 进程
+│   ├── sampling.py         # 采光换片争用编排: 拉起 sample-* 进程
 │   ├── jobs.py             # 异步 poll 任务管理器
 │   ├── server.py           # 标准库 http.server JSON API + 多端口监听
 │   └── static/index.html   # 中文可视化仪表盘
 ├── scripts/
 │   ├── check_matrix.py     # 命令行三场景矩阵 (退出码即验收结果)
-│   └── verify.sh           # 编译+矩阵+测试+HTTP 端到端自检
-├── tests/test_matrix.py    # 集成测试 (真实拉起 ELF)
+│   ├── check_sampling.py   # 采光换片争用规范三连
+│   └── verify.sh           # 编译+矩阵+采光争用+测试+HTTP 端到端自检
+├── tests/test_matrix.py    # 接班诊断集成测试 (真实拉起 ELF)
+├── tests/test_sampling.py  # 采光换片争用集成测试 (真实拉起 ELF)
 └── examples/curl.sh        # 全部 API 的 curl 示例
 ```
 
@@ -78,6 +90,17 @@
 | `new --shm … --mode wait\|poll` | 接班驱动：实际取锁并记录返回值、EOWNERDEAD 恢复、对账决策 |
 | `status --shm …` | 台架/锁/台账快照（单行 JSON） |
 | `unlink --shm …` | 删除共享内存对象 |
+
+采光换片争用 (独立 shm 布局, 原接口不受影响):
+
+| 子命令 | 角色 |
+|---|---|
+| `sample-init --shm … --start-slot 5 --slots 6 --step-ms 200 --mode read-priority\|sealed --swap-at-ms 60 --limit-ms 400 --probe 0:320 --probe 120:300 …` | 创建采光争用共享页 (进程共享读写锁 + 条件变量) |
+| `sample-bench --shm …` | 轮体: 收到换片令后按 `step-ms` 走一步并更新到位槽 |
+| `sample-probe --shm … --probe-id N` | 探头: `arrive_ms` 到达, 整段曝光持读锁 |
+| `sample-swap --shm …` | 换片驱动: `swap-at-ms` 请求, 写锁独占, `limit-ms` 时限 |
+| `sample-start --shm …` | 全部进程 ready 后统一起跑并设置 t0 |
+| `sample-status --shm …` | 争用快照 (逐路 PID/起止/槽号 + 换片结果) |
 
 ## 方式一：Docker Compose 启动诊断服务（推荐）
 
@@ -234,3 +257,113 @@ kill %1; bin/fwdiag unlink --shm "$SHM"
   `FWDIA_HOST_PORT_*` 改宿主映射。
 - 容器内 `/dev/shm` 过小：compose 已设 `shm_size: "64m"`（单次试验仅约 1 KB）。
 - 想快速跑自检：`make verify`（约数秒，move_ms 已调小）。
+
+---
+
+# 二、采光换片争用（新增，原接口照旧）
+
+多路探头**同槽交错采光**会把换片拖住：若轮体到位槽只用一把读写锁守卫，
+读优先 (PREFER_READER) 下不断到达的新探头可以持续插队，换片写者永远等不到锁，
+直到时限报 `ETIMEDOUT`。服务新增采光换片争用 API，原有
+`/api/v1/acceptance|matrix|trials|jobs` 的路径、参数与响应保持原样。
+
+## 模型（真实进程 + 真实 POSIX 原语）
+
+每路探头与换片各起**独立 Linux ELF 进程**（`bin/fwdiag sample-*`），
+统一传起始槽，按毫秒设单步时长、各路到达与曝光、换片时刻与时限：
+
+- **到位槽**由 `PTHREAD_PROCESS_SHARED` 读写锁 `wheel` 守卫：
+  - 探头拿到**读锁**才允许开拍，整段曝光持读锁 → 同槽多路**并行曝光**；
+  - 换片持**写锁**独占，转动中任何探头都进不来 → **转动中禁拍**；
+  - 同一路的首尾两次读数都在同一把读锁内完成 → **首尾必为同一到位槽**。
+- **读优先模式**（`--mode read-priority`，`PREFER_READER_NP`）：
+  新探头不断插队，换片被拖到 `limit_ms` → **ETIMEDOUT 且不发令**，
+  台架实收 0，始终停在原槽。
+- **封口换片**（`--mode sealed`，内核 `PREFER_WRITER_NONRECURSIVE_NP` + 用户态闸门）：
+  换片请求后到达的新探头**排队**（暂缓）；在途曝光照常收拍；换片到手后走一步，
+  **新槽到位后**暂缓探头**并行开拍**。若封口下仍超时，则不发令，暂缓探头
+  **立即回原槽**，与仍在途的曝光**并行**。
+- 换片等待自请求时刻起算（`wait_ms`），到期即 `ETIMEDOUT`；
+  重新检查一次内核写优先属性，仍拿不到锁才算超时。
+
+## 规范验收（`GET /api/v1/sampling/acceptance`）
+
+5 号起步、单步 200 ms、三路 0/120/340 ms 到达、曝光 320/300/240 ms、60 ms 换片：
+
+| 场景 | 换片结果 | 终槽 | 实收 | 开拍时刻 (ms) | 说明 |
+|---|---|---:|---:|---|---|
+| 读优先，时限 400 | **ETIMEDOUT** | **5** | **0** | 0 / 120 / 340 | 三路全程在 5 号并行，换片饿死、不发令 |
+| 封口，时限 400 | **OK** | **0** | **1** | 0 / 520 / 520 | 后两路在 0 号**重叠**开拍 |
+| 封口，时限 120 | **ETIMEDOUT** | **5** | **0** | 0 / 180 / 340 | 次路在首路收拍 (320) **之前**于 5 号开拍 |
+
+`make check-sampling` 输出同一张表；完整报告含逐路 `pid / start_ms / end_ms /
+first_slot / last_slot`、重叠曝光对 `parallel_exposures` 与换片 `wait_ms`。
+
+## 新增 API
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| GET | `/api/v1/sampling/info` | 模式、参数与锁语义说明 |
+| GET | `/api/v1/sampling/acceptance` | **规范三连验收**，返回结论 + 完整 trials |
+| GET/POST | `/api/v1/sampling` | 单次采光换片试验（见下方参数） |
+| GET/POST | `/api/v1/sampling/contention` | 按 `mode + limit_ms` 跑一组，返回换片/终槽/实收 |
+
+请求参数（query 或 JSON body）：
+
+```json
+{
+  "mode": "sealed",                 // sealed | read-priority (也接受 封口/读优先)
+  "start_slot": 5, "slots": 6,
+  "step_ms": 200,
+  "probes": [[0, 320], [120, 300], [340, 240]],
+  "swap_at_ms": 60,
+  "limit_ms": 400
+}
+```
+
+响应关键字段（每个 trial）：
+
+```json
+{
+  "mode": "sealed", "start_slot": 5, "target_slot": 0,
+  "probes": [
+    {"probe_id": 0, "pid": 335, "arrive_ms": 0, "exposure_ms": 320,
+     "start_ms": 0, "end_ms": 320, "first_slot": 5, "last_slot": 5,
+     "same_slot": true, "deferred": false}
+  ],
+  "pids": {"bench": 333, "swap": 334, "probes": [335, 336, 337]},
+  "swap": {"honor": true, "result": 0, "result_name": "OK",
+           "req_ms": 60, "locked_ms": 320, "wait_ms": 260,
+           "deferred_probes": 2, "aborted_probes": 0},
+  "final_slot": 0, "bench_received": 1, "bench_completed": 1,
+  "parallel_exposures": [{"probe_a": 2, "probe_b": 1, "overlap_ms": 240}],
+  "checks": {"all_probes_first_equals_last_slot": true,
+             "no_sampling_while_rotating": true,
+             "sealed_post_swap_probes_overlap": true, "...": true},
+  "passed": true
+}
+```
+
+```bash
+# 规范三连
+curl -s http://localhost:8080/api/v1/sampling/acceptance | python3 -m json.tool
+# 单次: 封口 + 400 ms 时限
+curl -s -X POST http://localhost:8080/api/v1/sampling \
+  -H 'Content-Type: application/json' \
+  -d '{"mode":"sealed","start_slot":5,"step_ms":200,"swap_at_ms":60,"limit_ms":400}' \
+  | python3 -m json.tool
+# 读优先 -> 必然 ETIMEDOUT / 停 5 / 收 0
+curl -s 'http://localhost:8080/api/v1/sampling/contention?mode=read-priority&limit_ms=400' \
+  | python3 -m json.tool
+```
+
+## Docker Compose 启动
+
+```bash
+docker compose up --build
+curl -s http://localhost:8080/api/v1/sampling/acceptance | python3 -m json.tool
+# 期望 "verdict": "PASS"
+```
+
+镜像内不依赖 pip；ELF 在 builder 阶段编译。容器内 `/dev/shm` 由 compose 设为 64m，
+单次采光试验约 2 KB。

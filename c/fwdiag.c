@@ -1,7 +1,7 @@
 /*
  * fwdiag.c — 六槽滤光轮换片 / 接班诊断 Linux ELF 台架样例
  *
- * 一个可执行文件, 五个子命令:
+ * 一个可执行文件, 原有五个交班子命令:
  *
  *   fwdiag init    --shm /fwdiag-<id> [--start-slot 5] [--slots 6]
  *                    创建并初始化 POSIX 共享状态 (含进程共享健壮互斥锁)。
@@ -19,10 +19,30 @@
  *   fwdiag unlink  --shm /fwdiag-<id>
  *                    删除共享内存对象。
  *
+ * 新增的“采光 / 换片争用”子命令 (独立 shm 布局, 原接口不受影响):
+ *
+ *   fwdiag sample-init   --shm NAME [--start-slot 5] [--slots 6] [--step-ms 200]
+ *                        --mode read-priority|sealed --swap-at-ms 60
+ *                        --limit-ms 400
+ *                        --probe <arrive_ms>:<exposure_ms> [--probe ...]
+ *   fwdiag sample-bench  --shm NAME
+ *   fwdiag sample-probe  --shm NAME --probe-id N
+ *   fwdiag sample-swap   --shm NAME
+ *   fwdiag sample-start  --shm NAME      (全部进程 ready 后统一起跑并设 t0)
+ *   fwdiag sample-status --shm NAME
+ *
+ * 轮体“到位槽”由 POSIX 进程共享读写锁保护:
+ *   - 探头整段曝光持有读锁 => 同槽并行曝光, 转动中无法开拍,
+ *     每路首尾必然读到同一到位槽;
+ *   - 换片进程以写锁独占 => 读优先模式下新探头可不断插队, 把换片拖到
+ *     时限 (ETIMEDOUT, 不发令); 封口模式先挡住新探头, 等在途曝光收拍、
+ *     新槽到位后让它们并行开拍; 一旦超时则暂缓探头立即回原槽,
+ *     与仍在途的曝光并行。
+ *
  * 编译: make
  * 链接: gcc -O2 -Wall -Wextra -pthread c/fwdiag.c -o bin/fwdiag
  *
- * 约定: 每次试验使用全新的 shm 名, 因此三次试验互不污染。
+ * 约定: 每次试验使用全新的 shm 名, 因此各次试验互不污染。
  */
 #define _GNU_SOURCE
 #include <stdio.h>
@@ -402,7 +422,16 @@ static void usage(FILE *out)
         "  new     --shm /fwdiag-<id> --mode wait|poll "
         "[--wait-timeout-ms 15000]\n"
         "  status  --shm /fwdiag-<id>\n"
-        "  unlink  --shm /fwdiag-<id>\n");
+        "  unlink  --shm /fwdiag-<id>\n"
+        "  sample-init   --shm NAME [--start-slot 5] [--slots 6] [--step-ms 200]\n"
+        "                --mode read-priority|sealed --swap-at-ms 60\n"
+        "                --limit-ms 400\n"
+        "                --probe <arrive_ms>:<exposure_ms> [--probe ...]\n"
+        "  sample-bench  --shm NAME\n"
+        "  sample-probe  --shm NAME --probe-id N\n"
+        "  sample-swap   --shm NAME\n"
+        "  sample-start  --shm NAME\n"
+        "  sample-status --shm NAME\n");
 }
 
 /* ---------------- 台架 (bench) ---------------- */
@@ -984,6 +1013,832 @@ static int cmd_new(int argc, char **argv)
     return timed_out ? NEW_EXIT_TIMEOUT : 0;
 }
 
+/* ---------------- 采光 / 换片争用台架 ---------------- */
+
+/*
+ * 与原交班试验完全独立的 shm 布局: 原 init/bench/old/new/status 使用的
+ * fw_shm_t 及其实验语义未做任何改动。
+ *
+ * 角色 (各自独立 Linux ELF 进程):
+ *   sample-bench  轮体: 收到换片令后按 step_ms 走一步, 在锁内更新到位槽;
+ *   sample-swap   换片驱动: 在 swap_at_ms 请求换片, 写锁独占, 时限 limit_ms;
+ *   sample-probe  探头: 在 arrive_ms 尝试开拍, 整段曝光持读锁。
+ *
+ * wheel = pthread_rwlock (PTHREAD_PROCESS_SHARED) 是“到位槽”的唯一守卫:
+ *   - 探头整段曝光持读锁 => 同槽可并行曝光; 换片写锁持有期间读锁排队,
+ *     所以转动中不可能开拍;
+ *   - 同一路探头首尾都在同一把读锁内读 slot, 因此必然读到同一到位槽。
+ *   - read-priority (PREFER_READER_NP): 新探头不断插队, 换片可被饿死到
+ *     limit_ms, 返回 ETIMEDOUT, 此时绝不下发换片令。
+ *   - sealed: 内核侧用 PREFER_WRITER_NONRECURSIVE_NP; 另加用户态封口闸门
+ *     seal_closed: 请求时刻之后才到达的新探头排队, 等在途曝光收拍、新槽
+ *     到位后再并行开拍。若换片仍超时, 闸门放开, 暂缓探头立即回原槽
+ *     (encoder_slot 未变), 与仍在途的曝光读锁并行。
+ *
+ * 锁序: mutex 内绝不阻塞在 wheel 上; wheel 临界区内绝不取 mutex 阻塞等待
+ * 其他进程 — 只有同进程内短暂的 mutex 记账, 无死锁环。
+ */
+#define S_MAX_PROBES  16
+#define S_MAX_SAMPLES (2 * S_MAX_PROBES + 8)
+#define S_PHASE_IDLE  0
+#define S_PHASE_RUN   1
+#define S_EV_START    0
+#define S_EV_END      1
+#define S_EV_SLOT     2
+
+typedef struct {
+    uint32_t magic;
+    uint32_t version;
+    int      slots;
+    int      start_slot;
+    int      step_ms;
+    int      swap_at_ms;
+    int      limit_ms;
+    int      sealed;
+
+    int      n_probes;
+    int      probe_arrive_ms[S_MAX_PROBES];
+    int      probe_exposure_ms[S_MAX_PROBES];
+    uint32_t probe_pid[S_MAX_PROBES];
+    int      probe_deferred[S_MAX_PROBES];
+    int      probe_started[S_MAX_PROBES];
+    int      probe_finished[S_MAX_PROBES];
+
+    int      encoder_slot;       /* 到位槽 (由 wheel 保护) */
+    int      target_slot;
+    int      started;
+    int      phase;
+    int      ready_count;
+    uint64_t t0_ms;
+
+    /* 换片驱动 */
+    uint32_t swap_pid;
+    int      swap_done;
+    int      swap_honor;         /* 1 = 下发换片令; 0 = 超时不发令 */
+    int      swap_result;        /* 0 / ETIMEDOUT */
+    int      swap_req_ms;
+    int      swap_locked_ms;
+    int      swap_released_ms;
+    int      swap_wait_ms;
+    int      swap_deferred_count;/* 因封口闸门暂缓的新探头数 */
+    int      swap_aborted_count; /* 超时时未及开拍的探头数 */
+    int      cmd_seq;
+    int      cmd_from;
+    int      cmd_to;
+    int      issued_ms;
+    int      swap_from_slot;
+    int      swap_to_slot;
+
+    /* 台架 */
+    uint32_t bench_pid;
+    int      bench_ready;
+    int      bench_received;
+    int      bench_completed;
+    int      bench_started_ms;
+    int      bench_done_ms;
+
+    /* 封口闸门 */
+    int      seal_closed;
+    int      seal_released_ms;
+
+    int      n_samples;
+    struct {
+        int      kind;
+        int      probe_id;       /* S_EV_SLOT 时为 -1 */
+        int      slot;
+        uint64_t t_ms;
+    } samples[S_MAX_SAMPLES];
+
+    pthread_rwlock_t wheel;
+    pthread_mutex_t  mutex;
+    pthread_cond_t   cv;
+} s_shm_t;
+
+#define S_MAGIC 0x53574150u      /* "SWAP" */
+
+static s_shm_t *map_s_shm(const char *name, int create)
+{
+    int flags = O_RDWR | (create ? O_CREAT : 0);
+    int fd = shm_open(name, flags, 0666);
+    if (fd < 0) {
+        fprintf(stderr, "fwdiag: shm_open(%s): %s\n", name, strerror(errno));
+        return NULL;
+    }
+    if (create && ftruncate(fd, (off_t)sizeof(s_shm_t)) != 0) {
+        fprintf(stderr, "fwdiag: ftruncate: %s\n", strerror(errno));
+        close(fd);
+        return NULL;
+    }
+    void *mem = mmap(NULL, sizeof(s_shm_t), PROT_READ | PROT_WRITE,
+                     MAP_SHARED, fd, 0);
+    int saved = errno;
+    close(fd);
+    if (mem == MAP_FAILED) {
+        fprintf(stderr, "fwdiag: mmap(%s): %s\n", name, strerror(saved));
+        return NULL;
+    }
+    return (s_shm_t *)mem;
+}
+
+static uint64_t mono_ms(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000u + (uint64_t)(ts.tv_nsec / 1000000L);
+}
+
+static uint64_t s_rel_ms(const s_shm_t *s)
+{
+    uint64_t now = mono_ms();
+    return now >= s->t0_ms ? now - s->t0_ms : 0;
+}
+
+/* 睡到 CLOCK_MONOTONIC 绝对毫秒 */
+static void sleep_abs_ms(uint64_t abs_ms)
+{
+    struct timespec ts;
+    ts.tv_sec = (time_t)(abs_ms / 1000u);
+    ts.tv_nsec = (long)(abs_ms % 1000u) * 1000000L;
+    while (clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &ts, NULL) == EINTR)
+        ;
+}
+
+/* 以 CLOCK_REALTIME 为基准, 在 now 上加 ms (timed rwlock 用) */
+static void rel_add_to_realtime(struct timespec *ts, int ms)
+{
+    clock_gettime(CLOCK_REALTIME, ts);
+    ts->tv_sec += (time_t)(ms / 1000);
+    ts->tv_nsec += (long)(ms % 1000) * 1000000L;
+    if (ts->tv_nsec >= 1000000000L) {
+        ts->tv_sec += 1;
+        ts->tv_nsec -= 1000000000L;
+    }
+}
+
+static void s_add_sample(s_shm_t *s, int kind, int probe_id, int slot,
+                         uint64_t t_ms)
+{
+    if (s->n_samples >= S_MAX_SAMPLES) return;
+    s->samples[s->n_samples].kind = kind;
+    s->samples[s->n_samples].probe_id = probe_id;
+    s->samples[s->n_samples].slot = slot;
+    s->samples[s->n_samples].t_ms = t_ms;
+    s->n_samples++;
+}
+
+/* 解析 "arrive_ms:exposure_ms" */
+static int parse_probe_spec(const char *spec, int *arrive, int *exposure)
+{
+    if (!spec) return -1;
+    const char *colon = strchr(spec, ':');
+    if (!colon || colon == spec || colon[1] == '\0') return -1;
+    char a[32];
+    size_t n = (size_t)(colon - spec);
+    if (n >= sizeof(a)) return -1;
+    memcpy(a, spec, n);
+    a[n] = '\0';
+    *arrive = atoi(a);
+    *exposure = atoi(colon + 1);
+    if (*arrive < 0) *arrive = 0;
+    if (*exposure < 1) *exposure = 1;
+    return 0;
+}
+
+/* 参加者: 登记 ready 并阻塞到 sample-start 设置 t0 */
+static int s_ready_and_wait(s_shm_t *s, const char *role)
+{
+    pthread_mutex_lock(&s->mutex);
+    s->ready_count++;
+    pthread_cond_broadcast(&s->cv);
+    while (!s->started)
+        pthread_cond_wait(&s->cv, &s->mutex);
+    pthread_mutex_unlock(&s->mutex);
+    (void)role;
+    return 0;
+}
+
+static int cmd_sample_init(int argc, char **argv)
+{
+    const char *name = arg_value(argc, argv, "--shm", NULL);
+    if (!name) {
+        fprintf(stderr, "fwdiag sample-init: missing --shm NAME\n");
+        return USAGE_EXIT;
+    }
+    int start_slot = atoi(arg_value(argc, argv, "--start-slot", "5"));
+    int slots = atoi(arg_value(argc, argv, "--slots", "6"));
+    if (slots < 2 || slots > 128) slots = FW_SLOTS_DEFAULT;
+    if (start_slot < 0 || start_slot >= slots) start_slot = 0;
+    int step_ms = atoi(arg_value(argc, argv, "--step-ms", "200"));
+    if (step_ms < 1) step_ms = 1;
+    if (step_ms > 600000) step_ms = 600000;
+    const char *mode = arg_value(argc, argv, "--mode", "read-priority");
+    if (strcmp(mode, "read-priority") != 0 && strcmp(mode, "sealed") != 0) {
+        fprintf(stderr, "fwdiag sample-init: bad --mode %s\n", mode);
+        return USAGE_EXIT;
+    }
+    int sealed = strcmp(mode, "sealed") == 0;
+    int swap_at_ms = atoi(arg_value(argc, argv, "--swap-at-ms", "60"));
+    if (swap_at_ms < 0) swap_at_ms = 0;
+    int limit_ms = atoi(arg_value(argc, argv, "--limit-ms", "400"));
+    if (limit_ms < 1) limit_ms = 1;
+    if (limit_ms > 600000) limit_ms = 600000;
+
+    int arr[S_MAX_PROBES];
+    int exp[S_MAX_PROBES];
+    int n = 0;
+    for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "--probe") != 0) continue;
+        if (i + 1 >= argc || n >= S_MAX_PROBES) break;
+        if (parse_probe_spec(argv[i + 1], &arr[n], &exp[n]) != 0) {
+            fprintf(stderr, "fwdiag sample-init: bad --probe %s "
+                            "(want arrive_ms:exposure_ms)\n", argv[i + 1]);
+            return USAGE_EXIT;
+        }
+        n++;
+        i++;
+    }
+    if (n < 1) {
+        fprintf(stderr, "fwdiag sample-init: need at least one --probe\n");
+        return USAGE_EXIT;
+    }
+
+    s_shm_t *s = map_s_shm(name, 1);
+    if (!s) return 1;
+    memset(s, 0, sizeof(*s));
+
+    s->magic = S_MAGIC;
+    s->version = FW_VERSION;
+    s->slots = slots;
+    s->start_slot = start_slot;
+    s->step_ms = step_ms;
+    s->swap_at_ms = swap_at_ms;
+    s->limit_ms = limit_ms;
+    s->sealed = sealed;
+    s->n_probes = n;
+    for (int i = 0; i < n; i++) {
+        s->probe_arrive_ms[i] = arr[i];
+        s->probe_exposure_ms[i] = exp[i];
+    }
+    s->encoder_slot = start_slot;
+    s->target_slot = -1;
+    s->phase = S_PHASE_IDLE;
+
+    pthread_rwlockattr_t ra;
+    pthread_rwlockattr_init(&ra);
+    pthread_rwlockattr_setpshared(&ra, PTHREAD_PROCESS_SHARED);
+    pthread_rwlockattr_setkind_np(
+        &ra, sealed ? PTHREAD_RWLOCK_PREFER_WRITER_NONRECURSIVE_NP
+                    : PTHREAD_RWLOCK_PREFER_READER_NP);
+    int rc = pthread_rwlock_init(&s->wheel, &ra);
+    pthread_rwlockattr_destroy(&ra);
+    if (rc != 0) {
+        fprintf(stderr, "fwdiag: rwlock init: %s\n", strerror(rc));
+        return 1;
+    }
+
+    pthread_mutexattr_t ma;
+    pthread_mutexattr_init(&ma);
+    pthread_mutexattr_setpshared(&ma, PTHREAD_PROCESS_SHARED);
+    pthread_mutex_init(&s->mutex, &ma);
+    pthread_mutexattr_destroy(&ma);
+
+    pthread_condattr_t ca;
+    pthread_condattr_init(&ca);
+    pthread_condattr_setpshared(&ca, PTHREAD_PROCESS_SHARED);
+    pthread_cond_init(&s->cv, &ca);
+    pthread_condattr_destroy(&ca);
+
+    char buf[1024];
+    jb_t jb;
+    jb_init(&jb, buf, sizeof(buf));
+    jb_add(&jb,
+           "{\"ok\":true,\"command\":\"sample-init\",\"shm\":\"%s\","
+           "\"sizeof_shm\":%zu,\"start_slot\":%d,\"slots\":%d,\"step_ms\":%d,"
+           "\"swap_at_ms\":%d,\"limit_ms\":%d,\"mode\":\"%s\",\"sealed\":%s,"
+           "\"n_probes\":%d,\"probes\":[",
+           name, sizeof(s_shm_t), start_slot, slots, step_ms,
+           swap_at_ms, limit_ms, sealed ? "sealed" : "read-priority",
+           sealed ? "true" : "false", n);
+    for (int i = 0; i < n; i++)
+        jb_add(&jb, "%s{\"probe_id\":%d,\"arrive_ms\":%d,\"exposure_ms\":%d}",
+               i ? "," : "", i, arr[i], exp[i]);
+    jb_add(&jb,
+           "],\"wheel_lock\":\"pthread_rwlock PTHREAD_PROCESS_SHARED %s\"}",
+           sealed ? "PREFER_WRITER_NONRECURSIVE" : "PREFER_READER");
+    emit_json(buf);
+    return 0;
+}
+
+/* ---------------- sample-bench: 轮体 ---------------- */
+
+static int cmd_sample_bench(int argc, char **argv)
+{
+    const char *name = arg_value(argc, argv, "--shm", NULL);
+    if (!name) {
+        fprintf(stderr, "fwdiag sample-bench: missing --shm NAME\n");
+        return USAGE_EXIT;
+    }
+    s_shm_t *s = map_s_shm(name, 0);
+    if (!s) return 1;
+    if (s->magic != S_MAGIC) {
+        fprintf(stderr, "fwdiag sample-bench: bad magic\n");
+        return 1;
+    }
+
+    pthread_mutex_lock(&s->mutex);
+    s->bench_pid = (uint32_t)getpid();
+    s->bench_ready = 1;
+    pthread_mutex_unlock(&s->mutex);
+    s_ready_and_wait(s, "sample-bench");
+
+    pthread_mutex_lock(&s->mutex);
+    for (;;) {
+        if (s->bench_received < s->cmd_seq) {
+            int seq = s->cmd_seq;
+            int from = s->cmd_from;
+            int to = s->cmd_to;
+            s->bench_received = seq;
+            s->bench_started_ms = (int)s_rel_ms(s);
+            int started_ms = s->bench_started_ms;
+            uint64_t t0 = s->t0_ms;
+            int step = s->step_ms;
+            pthread_mutex_unlock(&s->mutex);
+
+            {
+                char buf[512];
+                jb_t jb;
+                jb_init(&jb, buf, sizeof(buf));
+                jb_add(&jb,
+                       "{\"event\":\"bench-received\",\"role\":\"bench\","
+                       "\"pid\":%u,\"seq\":%d,\"from_slot\":%d,"
+                       "\"to_slot\":%d,\"t_ms\":%d}",
+                       (unsigned)getpid(), seq, from, to, started_ms);
+                emit_json(buf);
+            }
+
+            /* 转动中: 换片驱动持写锁, 探头无法开拍 */
+            sleep_abs_ms(t0 + (uint64_t)started_ms + (uint64_t)step);
+
+            pthread_mutex_lock(&s->mutex);
+            s->encoder_slot = to;
+            s->target_slot = to;
+            s->bench_completed = seq;
+            s->bench_done_ms = (int)s_rel_ms(s);
+            s_add_sample(s, S_EV_SLOT, -1, to,
+                         (uint64_t)s->bench_done_ms);
+            int done_ms = s->bench_done_ms;
+            pthread_cond_broadcast(&s->cv);
+            pthread_mutex_unlock(&s->mutex);
+
+            {
+                char buf[768];
+                jb_t jb;
+                jb_init(&jb, buf, sizeof(buf));
+                jb_add(&jb,
+                       "{\"event\":\"bench-settled\",\"role\":\"bench\","
+                       "\"pid\":%u,\"seq\":%d,\"from_slot\":%d,"
+                       "\"to_slot\":%d,\"encoder_slot\":%d,\"t_ms\":%d,"
+                       "\"step_ms\":%d}",
+                       (unsigned)getpid(), seq, from, to, to, done_ms, step);
+                emit_json(buf);
+            }
+            pthread_mutex_lock(&s->mutex);
+            continue;
+        }
+        if (s->swap_done) break;
+        pthread_cond_wait(&s->cv, &s->mutex);
+    }
+    int received = s->bench_received;
+    int completed = s->bench_completed;
+    int done_ms = s->bench_done_ms;
+    int final_slot = s->encoder_slot;
+    pthread_mutex_unlock(&s->mutex);
+
+    {
+        char buf[512];
+        jb_t jb;
+        jb_init(&jb, buf, sizeof(buf));
+        jb_add(&jb,
+               "{\"role\":\"bench\",\"ok\":true,\"event\":\"bench-final\","
+               "\"pid\":%u,\"received\":%d,\"completed\":%d,"
+               "\"encoder_slot\":%d,\"done_ms\":%d}",
+               (unsigned)getpid(), received, completed, final_slot, done_ms);
+        emit_json(buf);
+    }
+    return 0;
+}
+
+/* ---------------- sample-probe: 探头 ---------------- */
+
+static int cmd_sample_probe(int argc, char **argv)
+{
+    const char *name = arg_value(argc, argv, "--shm", NULL);
+    const char *id_s = arg_value(argc, argv, "--probe-id", NULL);
+    if (!name || !id_s) {
+        fprintf(stderr, "fwdiag sample-probe: missing --shm / --probe-id\n");
+        return USAGE_EXIT;
+    }
+    int id = atoi(id_s);
+    s_shm_t *s = map_s_shm(name, 0);
+    if (!s) return 1;
+    if (s->magic != S_MAGIC) {
+        fprintf(stderr, "fwdiag sample-probe: bad magic\n");
+        return 1;
+    }
+    if (id < 0 || id >= s->n_probes) {
+        fprintf(stderr, "fwdiag sample-probe: probe id out of range\n");
+        return USAGE_EXIT;
+    }
+    int arrive = s->probe_arrive_ms[id];
+    int exposure = s->probe_exposure_ms[id];
+    int sealed = s->sealed;
+
+    pthread_mutex_lock(&s->mutex);
+    s->probe_pid[id] = (uint32_t)getpid();
+    pthread_mutex_unlock(&s->mutex);
+    s_ready_and_wait(s, "sample-probe");
+
+    /* 到达时刻 (相对 t0) */
+    sleep_abs_ms(s->t0_ms + (uint64_t)arrive);
+
+    int deferred = 0;
+    if (sealed) {
+        /* 封口闸门: 换片请求后到达的新探头排队等它结束 */
+        pthread_mutex_lock(&s->mutex);
+        while (s->seal_closed && !s->swap_done) {
+            if (!deferred) {
+                deferred = 1;
+                s->probe_deferred[id] = 1;
+                s->swap_deferred_count++;
+            }
+            pthread_cond_wait(&s->cv, &s->mutex);
+        }
+        pthread_mutex_unlock(&s->mutex);
+    }
+
+    /* 读锁 = 轮体静止 (非转动中) 的许可; 拿锁后立刻读到位槽 */
+    struct timespec dl;
+    rel_add_to_realtime(&dl, arrive + s->limit_ms + s->step_ms + 5000);
+    int rc = pthread_rwlock_timedrdlock(&s->wheel, &dl);
+    if (rc != 0) {
+        pthread_mutex_lock(&s->mutex);
+        s->probe_finished[id] = 1;
+        pthread_mutex_unlock(&s->mutex);
+        {
+            char buf[512];
+            jb_t jb;
+            jb_init(&jb, buf, sizeof(buf));
+            jb_add(&jb,
+                   "{\"event\":\"probe-timeout\",\"role\":\"probe\","
+                   "\"probe_id\":%d,\"pid\":%u,\"result\":%d,"
+                   "\"result_name\":\"%s\",\"t_ms\":%llu}",
+                   id, (unsigned)getpid(), rc, errno_name(rc),
+                   (unsigned long long)s_rel_ms(s));
+            emit_json(buf);
+        }
+        return 1;
+    }
+
+    int first_slot = s->encoder_slot;
+    uint64_t start_ms = s_rel_ms(s);
+    pthread_mutex_lock(&s->mutex);
+    s->probe_started[id] = 1;
+    s_add_sample(s, S_EV_START, id, first_slot, start_ms);
+    pthread_mutex_unlock(&s->mutex);
+
+    {
+        char buf[768];
+        jb_t jb;
+        jb_init(&jb, buf, sizeof(buf));
+        jb_add(&jb,
+               "{\"event\":\"probe-start\",\"role\":\"probe\","
+               "\"probe_id\":%d,\"pid\":%u,\"slot\":%d,\"start_ms\":%llu,"
+               "\"arrive_ms\":%d,\"exposure_ms\":%d,\"deferred\":%s}",
+               id, (unsigned)getpid(), first_slot,
+               (unsigned long long)start_ms, arrive, exposure,
+               deferred ? "true" : "false");
+        emit_json(buf);
+    }
+
+    /* 整段曝光持读锁: 同槽多路并行, 转动中无法开拍 */
+    sleep_abs_ms(s->t0_ms + start_ms + (uint64_t)exposure);
+    int last_slot = s->encoder_slot;
+    uint64_t end_ms = s_rel_ms(s);
+    pthread_rwlock_unlock(&s->wheel);
+
+    pthread_mutex_lock(&s->mutex);
+    s->probe_finished[id] = 1;
+    s_add_sample(s, S_EV_END, id, last_slot, end_ms);
+    pthread_cond_broadcast(&s->cv);
+    pthread_mutex_unlock(&s->mutex);
+
+    {
+        char buf[1024];
+        jb_t jb;
+        jb_init(&jb, buf, sizeof(buf));
+        jb_add(&jb,
+               "{\"role\":\"probe\",\"ok\":true,\"event\":\"probe-final\","
+               "\"probe_id\":%d,\"pid\":%u,\"arrive_ms\":%d,"
+               "\"exposure_ms\":%d,\"first_slot\":%d,\"last_slot\":%d,"
+               "\"start_ms\":%llu,\"end_ms\":%llu,"
+               "\"actual_exposure_ms\":%llu,\"same_slot\":%s,"
+               "\"deferred\":%s,\"sealed\":%s}",
+               id, (unsigned)getpid(), arrive, exposure, first_slot,
+               last_slot, (unsigned long long)start_ms,
+               (unsigned long long)end_ms,
+               (unsigned long long)(end_ms - start_ms),
+               first_slot == last_slot ? "true" : "false",
+               deferred ? "true" : "false", sealed ? "true" : "false");
+        emit_json(buf);
+    }
+    return 0;
+}
+
+/* ---------------- sample-swap: 换片驱动 ---------------- */
+
+static int cmd_sample_swap(int argc, char **argv)
+{
+    const char *name = arg_value(argc, argv, "--shm", NULL);
+    if (!name) {
+        fprintf(stderr, "fwdiag sample-swap: missing --shm NAME\n");
+        return USAGE_EXIT;
+    }
+    s_shm_t *s = map_s_shm(name, 0);
+    if (!s) return 1;
+    if (s->magic != S_MAGIC) {
+        fprintf(stderr, "fwdiag sample-swap: bad magic\n");
+        return 1;
+    }
+    pthread_mutex_lock(&s->mutex);
+    s->swap_pid = (uint32_t)getpid();
+    pthread_mutex_unlock(&s->mutex);
+    s_ready_and_wait(s, "sample-swap");
+
+    sleep_abs_ms(s->t0_ms + (uint64_t)s->swap_at_ms);
+
+    int limit = s->limit_ms;
+    int sealed = s->sealed;
+    int from = s->start_slot;
+    int to = (s->start_slot + 1) % s->slots;
+
+    pthread_mutex_lock(&s->mutex);
+    int req_ms = (int)s_rel_ms(s);
+    s->swap_req_ms = req_ms;
+    s->swap_from_slot = from;
+    s->swap_to_slot = to;
+    s->cmd_from = from;
+    s->cmd_to = to;
+    if (sealed) s->seal_closed = 1;   /* 封口: 此后到达的探头排队 */
+    pthread_mutex_unlock(&s->mutex);
+
+    struct timespec dl;
+    rel_add_to_realtime(&dl, limit);
+    int rc = pthread_rwlock_timedwrlock(&s->wheel, &dl);
+    int locked_ms = (int)s_rel_ms(s);
+
+    if (rc != 0) {
+        /* 超时: 绝不下发换片令; 到位槽保持原槽; 放开闸门让暂缓探头立即开拍 */
+        pthread_mutex_lock(&s->mutex);
+        int aborted = 0;
+        for (int i = 0; i < s->n_probes; i++)
+            if (!s->probe_started[i]) aborted++;
+        s->swap_result = rc;
+        s->swap_honor = 0;
+        s->swap_locked_ms = -1;
+        s->swap_wait_ms = locked_ms - req_ms;
+        s->swap_aborted_count = aborted;
+        s->swap_released_ms = (int)s_rel_ms(s);
+        s->swap_done = 1;
+        s->seal_closed = 0;
+        s->seal_released_ms = s->swap_released_ms;
+        int final_slot = s->encoder_slot;
+        pthread_cond_broadcast(&s->cv);
+        pthread_mutex_unlock(&s->mutex);
+
+        {
+            char buf[1024];
+            jb_t jb;
+            jb_init(&jb, buf, sizeof(buf));
+            jb_add(&jb,
+                   "{\"event\":\"swap-timeout\",\"role\":\"swap\","
+                   "\"pid\":%u,\"result\":%d,\"result_name\":\"%s\","
+                   "\"honor\":false,\"issued_command\":false,"
+                   "\"from_slot\":%d,\"to_slot\":%d,\"req_ms\":%d,"
+                   "\"wait_ms\":%d,\"limit_ms\":%d,\"sealed\":%s,"
+                   "\"deferred_probes\":%d,\"aborted_probes\":%d,"
+                   "\"final_slot\":%d}",
+                   (unsigned)getpid(), rc, errno_name(rc), from, to, req_ms,
+                   s->swap_wait_ms, limit, sealed ? "true" : "false",
+                   s->swap_deferred_count, aborted, final_slot);
+            emit_json(buf);
+        }
+        {
+            char buf[1024];
+            jb_t jb;
+            jb_init(&jb, buf, sizeof(buf));
+            jb_add(&jb,
+                   "{\"role\":\"swap\",\"ok\":false,\"event\":\"swap-final\","
+                   "\"pid\":%u,\"honor\":false,\"result\":%d,"
+                   "\"result_name\":\"%s\",\"from_slot\":%d,\"to_slot\":%d,"
+                   "\"req_ms\":%d,\"locked_ms\":-1,\"wait_ms\":%d,"
+                   "\"limit_ms\":%d,\"sealed\":%s,"
+                   "\"deferred_probes\":%d,\"aborted_probes\":%d,"
+                   "\"final_slot\":%d,\"issued_command\":false}",
+                   (unsigned)getpid(), rc, errno_name(rc), from, to, req_ms,
+                   s->swap_wait_ms, limit, sealed ? "true" : "false",
+                   s->swap_deferred_count, aborted, final_slot);
+            emit_json(buf);
+        }
+        return 1;
+    }
+
+    /* 已持写锁: 转动中, 探头读锁排队 */
+    pthread_mutex_lock(&s->mutex);
+    s->swap_honor = 1;
+    s->swap_result = 0;
+    s->swap_locked_ms = locked_ms;
+    s->swap_wait_ms = locked_ms - req_ms;
+    s->cmd_seq++;
+    int seq = s->cmd_seq;
+    s->issued_ms = (int)s_rel_ms(s);
+    pthread_cond_broadcast(&s->cv);
+    while (s->bench_completed < seq)
+        pthread_cond_wait(&s->cv, &s->mutex);
+    int done_ms = s->bench_done_ms;
+    s->swap_released_ms = (int)s_rel_ms(s);
+    pthread_mutex_unlock(&s->mutex);
+
+    pthread_rwlock_unlock(&s->wheel);
+
+    pthread_mutex_lock(&s->mutex);
+    s->swap_done = 1;
+    s->seal_closed = 0;
+    s->seal_released_ms = (int)s_rel_ms(s);
+    pthread_cond_broadcast(&s->cv);
+    pthread_mutex_unlock(&s->mutex);
+
+    {
+        char buf[1024];
+        jb_t jb;
+        jb_init(&jb, buf, sizeof(buf));
+        jb_add(&jb,
+               "{\"event\":\"swap-completed\",\"role\":\"swap\","
+               "\"pid\":%u,\"result\":0,\"result_name\":\"OK\","
+               "\"honor\":true,\"issued_command\":true,"
+               "\"from_slot\":%d,\"to_slot\":%d,\"req_ms\":%d,"
+               "\"locked_ms\":%d,\"wait_ms\":%d,\"bench_done_ms\":%d,"
+               "\"released_ms\":%d,\"limit_ms\":%d,\"sealed\":%s,"
+               "\"deferred_probes\":%d,\"final_slot\":%d}",
+               (unsigned)getpid(), from, to, req_ms, locked_ms,
+               s->swap_wait_ms, done_ms, s->swap_released_ms, limit,
+               sealed ? "true" : "false", s->swap_deferred_count, to);
+        emit_json(buf);
+    }
+    {
+        char buf[1024];
+        jb_t jb;
+        jb_init(&jb, buf, sizeof(buf));
+        jb_add(&jb,
+               "{\"role\":\"swap\",\"ok\":true,\"event\":\"swap-final\","
+               "\"pid\":%u,\"honor\":true,\"result\":0,"
+               "\"result_name\":\"OK\",\"from_slot\":%d,\"to_slot\":%d,"
+               "\"req_ms\":%d,\"locked_ms\":%d,\"wait_ms\":%d,"
+               "\"limit_ms\":%d,\"sealed\":%s,\"deferred_probes\":%d,"
+               "\"aborted_probes\":0,\"final_slot\":%d,"
+               "\"issued_command\":true}",
+               (unsigned)getpid(), from, to, req_ms, locked_ms,
+               s->swap_wait_ms, limit, sealed ? "true" : "false",
+               s->swap_deferred_count, to);
+        emit_json(buf);
+    }
+    return 0;
+}
+
+/* ---------------- sample-start: 统一起跑 ---------------- */
+
+static int cmd_sample_start(int argc, char **argv)
+{
+    const char *name = arg_value(argc, argv, "--shm", NULL);
+    if (!name) {
+        fprintf(stderr, "fwdiag sample-start: missing --shm NAME\n");
+        return USAGE_EXIT;
+    }
+    int timeout_ms = atoi(arg_value(argc, argv, "--timeout-ms", "5000"));
+    s_shm_t *s = map_s_shm(name, 0);
+    if (!s) return 1;
+    if (s->magic != S_MAGIC) {
+        fprintf(stderr, "fwdiag sample-start: bad magic\n");
+        return 1;
+    }
+    int expect = 2 + s->n_probes;
+
+    struct timespec dl;
+    rel_add_to_realtime(&dl, timeout_ms);
+    pthread_mutex_lock(&s->mutex);
+    while (s->ready_count < expect) {
+        int r = pthread_cond_timedwait(&s->cv, &s->mutex, &dl);
+        if (r == ETIMEDOUT) break;
+    }
+    int ready = s->ready_count;
+    if (ready < expect) {
+        pthread_mutex_unlock(&s->mutex);
+        char buf[512];
+        jb_t jb;
+        jb_init(&jb, buf, sizeof(buf));
+        jb_add(&jb,
+               "{\"ok\":false,\"command\":\"sample-start\",\"ready\":%d,"
+               "\"expected\":%d,\"error\":\"not all participants ready\"}",
+               ready, expect);
+        emit_json(buf);
+        return 1;
+    }
+    s->t0_ms = mono_ms();
+    s->started = 1;
+    s->phase = S_PHASE_RUN;
+    pthread_cond_broadcast(&s->cv);
+    uint64_t t0 = s->t0_ms;
+    pthread_mutex_unlock(&s->mutex);
+
+    char buf[512];
+    jb_t jb;
+    jb_init(&jb, buf, sizeof(buf));
+    jb_add(&jb,
+           "{\"ok\":true,\"command\":\"sample-start\",\"ready\":%d,"
+           "\"expected\":%d,\"t0_ms\":%llu,\"n_probes\":%d,\"step_ms\":%d,"
+           "\"swap_at_ms\":%d,\"limit_ms\":%d,\"sealed\":%s}",
+           ready, expect, (unsigned long long)t0, s->n_probes, s->step_ms,
+           s->swap_at_ms, s->limit_ms, s->sealed ? "true" : "false");
+    emit_json(buf);
+    return 0;
+}
+
+/* ---------------- sample-status: 快照 ---------------- */
+
+static int cmd_sample_status(int argc, char **argv)
+{
+    const char *name = arg_value(argc, argv, "--shm", NULL);
+    if (!name) {
+        fprintf(stderr, "fwdiag sample-status: missing --shm NAME\n");
+        return USAGE_EXIT;
+    }
+    s_shm_t *s = map_s_shm(name, 0);
+    if (!s) return 1;
+    if (s->magic != S_MAGIC) {
+        fprintf(stderr, "fwdiag sample-status: bad magic\n");
+        return 1;
+    }
+
+    char buf[24576];
+    jb_t jb;
+    jb_init(&jb, buf, sizeof(buf));
+
+    pthread_mutex_lock(&s->mutex);
+    jb_add(&jb,
+           "{\"ok\":true,\"command\":\"sample-status\",\"start_slot\":%d,"
+           "\"slots\":%d,\"step_ms\":%d,\"swap_at_ms\":%d,\"limit_ms\":%d,"
+           "\"sealed\":%s,\"encoder_slot\":%d,\"target_slot\":%d,"
+           "\"started\":%s,\"ready_count\":%d,\"expected_ready\":%d,"
+           "\"seal_closed\":%d,\"seal_released_ms\":%d,"
+           "\"bench\":{\"pid\":%u,\"ready\":%d,\"received\":%d,"
+           "\"completed\":%d,\"started_ms\":%d,\"done_ms\":%d},"
+           "\"swap\":{\"pid\":%u,\"done\":%d,\"honor\":%d,\"result\":%d,"
+           "\"result_name\":\"%s\",\"req_ms\":%d,\"locked_ms\":%d,"
+           "\"released_ms\":%d,\"wait_ms\":%d,\"from_slot\":%d,"
+           "\"to_slot\":%d,\"deferred_probes\":%d,\"aborted_probes\":%d,"
+           "\"issued_ms\":%d},\"probes\":[",
+           s->start_slot, s->slots, s->step_ms, s->swap_at_ms, s->limit_ms,
+           s->sealed ? "true" : "false", s->encoder_slot, s->target_slot,
+           s->started ? "true" : "false", s->ready_count, 2 + s->n_probes,
+           s->seal_closed, s->seal_released_ms,
+           s->bench_pid, s->bench_ready, s->bench_received,
+           s->bench_completed, s->bench_started_ms, s->bench_done_ms,
+           s->swap_pid, s->swap_done, s->swap_honor, s->swap_result,
+           errno_name(s->swap_result), s->swap_req_ms, s->swap_locked_ms,
+           s->swap_released_ms, s->swap_wait_ms, s->swap_from_slot,
+           s->swap_to_slot, s->swap_deferred_count, s->swap_aborted_count,
+           s->issued_ms);
+    for (int i = 0; i < s->n_probes; i++) {
+        jb_add(&jb,
+               "%s{\"probe_id\":%d,\"arrive_ms\":%d,\"exposure_ms\":%d,"
+               "\"pid\":%u,\"deferred\":%d,\"started\":%d,\"finished\":%d}",
+               i ? "," : "", i, s->probe_arrive_ms[i],
+               s->probe_exposure_ms[i], s->probe_pid[i],
+               s->probe_deferred[i], s->probe_started[i],
+               s->probe_finished[i]);
+    }
+    jb_add(&jb, "],\"samples\":[");
+    for (int i = 0; i < s->n_samples; i++) {
+        jb_add(&jb, "%s{\"kind\":%d,\"probe_id\":%d,\"slot\":%d,\"t_ms\":%llu}",
+               i ? "," : "", s->samples[i].kind, s->samples[i].probe_id,
+               s->samples[i].slot, (unsigned long long)s->samples[i].t_ms);
+    }
+    jb_add(&jb, "]}");
+    pthread_mutex_unlock(&s->mutex);
+
+    emit_json(buf);
+    return 0;
+}
+
 /* ---------------- 入口 ---------------- */
 
 int main(int argc, char **argv)
@@ -1000,6 +1855,12 @@ int main(int argc, char **argv)
     if (strcmp(argv[1], "new") == 0) return cmd_new(argc, argv);
     if (strcmp(argv[1], "status") == 0) return cmd_status(argc, argv);
     if (strcmp(argv[1], "unlink") == 0) return cmd_unlink(argc, argv);
+    if (strcmp(argv[1], "sample-init") == 0) return cmd_sample_init(argc, argv);
+    if (strcmp(argv[1], "sample-bench") == 0) return cmd_sample_bench(argc, argv);
+    if (strcmp(argv[1], "sample-probe") == 0) return cmd_sample_probe(argc, argv);
+    if (strcmp(argv[1], "sample-swap") == 0) return cmd_sample_swap(argc, argv);
+    if (strcmp(argv[1], "sample-start") == 0) return cmd_sample_start(argc, argv);
+    if (strcmp(argv[1], "sample-status") == 0) return cmd_sample_status(argc, argv);
 
     fprintf(stderr, "fwdiag: unknown subcommand '%s'\n", argv[1]);
     usage(stderr);

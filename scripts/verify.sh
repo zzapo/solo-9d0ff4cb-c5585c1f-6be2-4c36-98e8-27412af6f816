@@ -7,17 +7,20 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
 PORT="${1:-${FWDIA_VERIFY_PORT:-18090}}"
 
-echo "== [1/4] 编译 Linux ELF 台架 =="
+echo "== [1/5] 编译 Linux ELF 台架 =="
 make build
 
-echo "== [2/4] 规范三场景矩阵 (5 号起步, move_ms=200) =="
+echo "== [2/5] 规范三场景矩阵 (5 号起步, move_ms=200) =="
 python3 scripts/check_matrix.py --start-slot 5 --move-ms 200 \
   --json-out /tmp/fw_verify_matrix.json
 
-echo "== [3/4] Python 集成测试 (真实拉起 ELF 进程) =="
+echo "== [3/5] 采光/换片争用规范三连 (读优先 400 / 封口 400 / 封口 120) =="
+python3 scripts/check_sampling.py --json-out /tmp/fw_verify_sampling.json
+
+echo "== [4/5] Python 集成测试 (真实拉起 ELF 进程) =="
 PYTHONPATH="$ROOT/src" python3 -m unittest discover -s tests
 
-echo "== [4/4] 启动诊断 API 并做 HTTP 验收 (127.0.0.1:$PORT) =="
+echo "== [5/5] 启动诊断 API 并做 HTTP 验收 (127.0.0.1:$PORT) =="
 PYTHONPATH="$ROOT/src" python3 run_server.py --host 127.0.0.1 --port "$PORT" \
   >/tmp/fw_verify_server.log 2>&1 &
 SRV_PID=$!
@@ -99,7 +102,33 @@ assert trial["encoder_final_slot"] == 0 and trial["bench_commands_received"] == 
 assert trial["successor_decision"] == "recover_and_issue_single_advance"
 print("[verify] /api/v1/trials poll 补发路径断言通过")
 
-print("\nVERIFY OK: 编译 / 矩阵 / 测试 / HTTP API 全部通过")
+# 4) 采光/换片争用: 规范三连 + 单次争用端点
+samp = get("/api/v1/sampling/acceptance", timeout=120)
+assert samp["verdict"] == "PASS", samp["summary"]
+got = [(r["mode"], r["limit_ms"], r["swap_result_name"], r["final_slot"],
+        r["bench_received"]) for r in samp["results"]]
+expect = [("read-priority", 400, "ETIMEDOUT", 5, 0),
+          ("sealed", 400, "OK", 0, 1),
+          ("sealed", 120, "ETIMEDOUT", 5, 0)]
+assert got == expect, got
+sealed = samp["trials"][1]
+p1, p2 = sealed["probes"][1], sealed["probes"][2]
+assert p1["first_slot"] == p2["first_slot"] == 0
+assert p1["start_ms"] == p2["start_ms"]
+assert sealed["parallel_exposures"], "expected parallel post-swap exposures"
+short = samp["trials"][2]
+assert short["probes"][1]["start_ms"] < short["probes"][0]["end_ms"]
+print("[verify] 采光/换片规范三连断言通过: "
+      "读优先 ETIMEDOUT/停5/收0, 封口 OK/终0/收1, 封口120 超时/首尾同行")
+
+cont = post("/api/v1/sampling/contention",
+            {"mode": "read-priority", "limit_ms": 400})["trial"]
+assert cont["swap_result_name"] == "ETIMEDOUT"
+assert cont["final_slot"] == 5 and cont["bench_received"] == 0
+assert all(p["same_slot"] for p in cont["probes"])
+print("[verify] /api/v1/sampling/contention 争用断言通过")
+
+print("\nVERIFY OK: 编译 / 矩阵 / 采光争用 / 测试 / HTTP API 全部通过")
 PY
 
 echo "== verify.sh 完成 =="

@@ -34,3 +34,16 @@ curl -s "$BASE/api/v1/jobs/$JID" | python3 -m json.tool
 echo "### 或长等终态"
 curl -s -X POST "$BASE/api/v1/jobs/$JID/wait" -H 'Content-Type: application/json' \
   -d '{"timeout_ms":10000}' | python3 -m json.tool
+
+echo "### 采光/换片争用规范三连 (读优先 400 / 封口 400 / 封口 120)"
+curl -s "$BASE/api/v1/sampling/acceptance" \
+  | python3 -c 'import json,sys; r=json.load(sys.stdin); print(json.dumps({"verdict":r["verdict"],"results":r["results"],"summary":r["summary"]}, ensure_ascii=False, indent=2))'
+
+echo "### 单次采光试验: 封口 + 400 ms 时限 (应换到 0 号, 实收 1)"
+curl -s -X POST "$BASE/api/v1/sampling" -H 'Content-Type: application/json' \
+  -d '{"mode":"sealed","start_slot":5,"step_ms":200,"swap_at_ms":60,"limit_ms":400}' \
+  | python3 -c 'import json,sys; t=json.load(sys.stdin)["trial"]; print(json.dumps({"mode":t["mode"],"swap":t["swap"],"final_slot":t["final_slot"],"bench_received":t["bench_received"],"probes":t["probes"],"parallel_exposures":t["parallel_exposures"]}, ensure_ascii=False, indent=2))'
+
+echo "### 读优先争用: 400 ms 时限 (应 ETIMEDOUT, 停 5 号, 实收 0)"
+curl -s "$BASE/api/v1/sampling/contention?mode=read-priority&limit_ms=400" \
+  | python3 -c 'import json,sys; r=json.load(sys.stdin); print(json.dumps({k:r[k] for k in ("mode","limit_ms","swap_result","swap_honored","final_slot","bench_received","passed")}, ensure_ascii=False, indent=2))'

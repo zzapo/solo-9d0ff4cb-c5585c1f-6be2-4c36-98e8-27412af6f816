@@ -16,6 +16,12 @@
     GET  /api/v1/jobs                    任务列表
     GET  /api/v1/jobs/<id>               查询任务终态
     POST /api/v1/jobs/<id>/wait          长等到终态
+
+采光 / 换片争用 (新增, 原端点行为不变):
+    GET  /api/v1/sampling/acceptance     一键跑规范三连 (读优先 400 / 封口 400 / 封口 120)
+    GET  /api/v1/sampling/info           参数、模式与锁语义说明
+    GET|POST /api/v1/sampling            单次采光换片试验 (探头到达/曝光、换片时刻/时限/模式)
+    GET|POST /api/v1/sampling/contention 按 mode+limit 跑一组并给出换片/终槽/实收结论
 """
 from __future__ import annotations
 
@@ -29,7 +35,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, urlparse
 
-from . import EOWNERDEAD, SLOTS, START_SLOT, __version__
+from . import EOWNERDEAD, ETIMEDOUT, SLOTS, START_SLOT, __version__
 from .jobs import job_manager
 from .runner import (
     SCENARIO_META,
@@ -39,6 +45,13 @@ from .runner import (
     run_matrix,
     run_single_trial,
     utc_now_iso,
+)
+from .sampling import (
+    CANONICAL_PROBES,
+    normalize_swap_mode,
+    normalize_probes,
+    run_sampling_acceptance,
+    run_sampling_trial,
 )
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
@@ -181,6 +194,18 @@ class ApiHandler(BaseHTTPRequestHandler):
                 return self.handle_jobs_collection(method)
             if path.startswith(f"{API_PREFIX}/jobs/") or path.startswith("/api/jobs/"):
                 return self.handle_job_item(path, method)
+            if path in (f"{API_PREFIX}/sampling/info", "/api/sampling/info"):
+                return self.handle_sampling_info()
+            if path in (f"{API_PREFIX}/sampling/acceptance",
+                        "/api/sampling/acceptance",
+                        "/api/sampling/diagnose"):
+                return self.handle_sampling_acceptance()
+            if path in (f"{API_PREFIX}/sampling/contention",
+                        "/api/sampling/contention"):
+                return self.handle_sampling_contention()
+            if path in (f"{API_PREFIX}/sampling", "/api/sampling",
+                        f"{API_PREFIX}/sampling/trial"):
+                return self.handle_sampling_trial()
             return self.send_error_json(404, f"未知路径: {path}")
         except ValueError as exc:
             return self.send_error_json(400, str(exc))
@@ -259,6 +284,15 @@ class ApiHandler(BaseHTTPRequestHandler):
                 {"method": "GET", "path": "/api/v1/jobs/<job_id>"},
                 {"method": "POST", "path": "/api/v1/jobs/<job_id>/wait",
                  "body": '{"timeout_ms":10000}'},
+                {"method": "GET", "path": "/api/v1/sampling/info"},
+                {"method": "GET", "path": "/api/v1/sampling/acceptance",
+                 "note": "采光/换片争用规范三连"},
+                {"method": "GET|POST", "path": "/api/v1/sampling",
+                 "body": '{"mode":"sealed|read-priority","start_slot":5,'
+                         '"step_ms":200,"probes":[[0,320],[120,300],[340,240]],'
+                         '"swap_at_ms":60,"limit_ms":400}'},
+                {"method": "GET|POST", "path": "/api/v1/sampling/contention",
+                 "body": '{"mode":"read-priority","limit_ms":400}'},
             ],
         })
 
@@ -392,6 +426,127 @@ class ApiHandler(BaseHTTPRequestHandler):
             return self.send_json({"ok": True, "job": job.public()})
 
         return self.send_error_json(404, f"未知任务路径: {path}")
+
+    # ---------- 采光 / 换片争用端点 ----------
+
+    @staticmethod
+    def _sampling_params(params: dict[str, Any]) -> dict[str, Any]:
+        """归一采光试验参数; 返回 run_sampling_trial 的关键字参数。"""
+        if params.get("mode") or params.get("swap_mode"):
+            mode = normalize_swap_mode(params.get("mode")
+                                       or params.get("swap_mode"))
+        else:
+            seal_flag = str(params.get("seal", "")).strip().lower()
+            mode = "sealed" if seal_flag in ("1", "true", "yes", "on") \
+                else "read-priority"
+        start_slot = ApiHandler._as_int(params, "start_slot", START_SLOT, 0, 127)
+        slots = ApiHandler._as_int(params, "slots", SLOTS, 2, 128)
+        step_ms = ApiHandler._as_int(params, "step_ms", 200, 1, 600000)
+        swap_at_ms = ApiHandler._as_int(params, "swap_at_ms", 60, 0, 600000)
+        limit_ms = ApiHandler._as_int(params, "limit_ms", 400, 1, 600000)
+        probes_raw = params.get("probes")
+        if probes_raw in (None, ""):
+            probes = list(CANONICAL_PROBES)
+        else:
+            probes = normalize_probes(probes_raw)
+        if not probes:
+            raise ValueError("probes 不能为空")
+        return {
+            "mode": mode,
+            "start_slot": start_slot,
+            "slots": slots,
+            "step_ms": step_ms,
+            "probes": probes,
+            "swap_at_ms": swap_at_ms,
+            "limit_ms": limit_ms,
+        }
+
+    def handle_sampling_info(self) -> None:
+        self.send_json({
+            "service": "fw-sampling-swap-contention",
+            "description_zh": (
+                "多路探头同槽采光与换片的 POSIX 读写锁争用: 每路探头与换片各起独立 "
+                "Linux ELF 进程; 到位槽由 PTHREAD_PROCESS_SHARED 读写锁守卫, 探头"
+                "整段曝光持读锁 (同槽并行, 转动中禁拍), 换片持写锁; 读优先时新探头"
+                "不断插队可把换片拖到时限 (ETIMEDOUT, 不发令); 封口模式先挡新探头, "
+                "在途收拍、新槽到位后并行开拍。"
+            ),
+            "modes": {
+                "read-priority": "PREFER_READER: 新探头持续插队, 换片可被饿死。",
+                "sealed": "封口: 写者等待即封口, 新探头排队待新槽到位后并行开拍。",
+            },
+            "constants": {
+                "slots": SLOTS,
+                "start_slot": START_SLOT,
+                "canonical_target_slot": (START_SLOT + 1) % SLOTS,
+                "ETIMEDOUT": ETIMEDOUT,
+                "step_ms_default": 200,
+                "limit_ms_default": 400,
+            },
+            "default_probes": [
+                {"probe_id": i, "arrive_ms": a, "exposure_ms": e}
+                for i, (a, e) in enumerate(CANONICAL_PROBES)
+            ],
+            "endpoints": [
+                {"method": "GET", "path": "/api/v1/sampling/info"},
+                {"method": "GET", "path": "/api/v1/sampling/acceptance",
+                 "note": "规范三连: 读优先 400 / 封口 400 / 封口 120"},
+                {"method": "GET|POST", "path": "/api/v1/sampling",
+                 "body": '{"mode":"sealed","start_slot":5,"step_ms":200,'
+                         '"probes":[[0,320],[120,300],[340,240]],'
+                         '"swap_at_ms":60,"limit_ms":400}'},
+                {"method": "GET|POST", "path": "/api/v1/sampling/contention",
+                 "body": '{"mode":"read-priority","limit_ms":400}'},
+            ],
+        })
+
+    def handle_sampling_acceptance(self) -> None:
+        report = run_sampling_acceptance()
+        ok = report["summary"]["all_passed"]
+        self.send_json({
+            "ok": ok,
+            "verdict": "PASS" if ok else "FAIL",
+            "generated_at": report["generated_at"],
+            "spec": report["spec"],
+            "results": report["results"],
+            "summary": report["summary"],
+            "details": report["details"],
+            "trials": report["trials"],
+        }, status=200 if ok else 500)
+
+    def handle_sampling_trial(self) -> None:
+        params = self.merged_params()
+        kwargs = self._sampling_params(params)
+        trial = run_sampling_trial(**kwargs)
+        self.send_json({"ok": trial["passed"], "trial": trial},
+                       status=200 if trial["passed"] else 500)
+
+    def handle_sampling_contention(self) -> None:
+        params = self.merged_params()
+        mode = normalize_swap_mode(params.get("mode") or "read-priority")
+        limit_ms = self._as_int(params, "limit_ms", 400, 1, 600000)
+        start_slot = self._as_int(params, "start_slot", START_SLOT, 0, 127)
+        slots = self._as_int(params, "slots", SLOTS, 2, 128)
+        step_ms = self._as_int(params, "step_ms", 200, 1, 600000)
+        swap_at_ms = self._as_int(params, "swap_at_ms", 60, 0, 600000)
+        probes_raw = params.get("probes")
+        probes = (list(CANONICAL_PROBES) if probes_raw in (None, "")
+                  else normalize_probes(probes_raw))
+        trial = run_sampling_trial(
+            mode=mode, start_slot=start_slot, slots=slots, step_ms=step_ms,
+            probes=probes, swap_at_ms=swap_at_ms, limit_ms=limit_ms,
+        )
+        self.send_json({
+            "ok": trial["passed"],
+            "mode": mode,
+            "limit_ms": limit_ms,
+            "swap_result": trial["swap_result_name"],
+            "swap_honored": trial["swap_honored"],
+            "final_slot": trial["final_slot"],
+            "bench_received": trial["bench_received"],
+            "passed": trial["passed"],
+            "trial": trial,
+        }, status=200 if trial["passed"] else 500)
 
 
 def parse_port_list(value: str | None) -> list[int]:

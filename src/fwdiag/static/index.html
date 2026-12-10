@@ -88,6 +88,28 @@
   </section>
 
   <section class="card">
+    <h2>④ 采光 / 换片争用（多路探头 · POSIX 读写锁）</h2>
+    <div class="row">
+      <label>模式
+        <select id="sampMode">
+          <option value="read-priority">read-priority · 读优先（可饿死换片）</option>
+          <option value="sealed">sealed · 封口换片</option>
+        </select>
+      </label>
+      <label>换片时刻 ms <input id="sampAt" type="number" value="60" min="0" style="width:90px"></label>
+      <label>时限 ms <input id="sampLimit" type="number" value="400" min="1" style="width:90px"></label>
+      <button id="btnSampAcc">规范三连 /sampling/acceptance</button>
+      <button id="btnSamp" class="secondary">单次试验 /sampling</button>
+      <span id="sampVerdict" class="muted"></span>
+    </div>
+    <p class="muted" style="margin:10px 0 0">
+      5 号起步 · 单步 200 ms · 三路 0/120/340 到达 · 曝光 320/300/240 ms。
+      静止时同槽并行曝光，转动中禁拍；每路首尾须读到同一到位槽。
+    </p>
+    <div id="sampTable"></div>
+  </section>
+
+  <section class="card">
     <h2>API 速查</h2>
     <p class="muted" style="margin:0">
       <code>GET /healthz</code> · <code>GET /api/v1/info</code> ·
@@ -96,7 +118,9 @@
       <code>POST /api/v1/trials</code> ·
       <code>POST /api/v1/jobs</code> ·
       <code>GET /api/v1/jobs/&lt;id&gt;</code> ·
-      <code>POST /api/v1/jobs/&lt;id&gt;/wait</code>
+      <code>POST /api/v1/jobs/&lt;id&gt;/wait</code> ·
+      <code>GET /api/v1/sampling/acceptance</code> ·
+      <code>GET|POST /api/v1/sampling</code>
     </p>
   </section>
 </main>
@@ -203,11 +227,72 @@ async function waitJob(){
     const data = await resp.json(); renderJob(data.job);
   } finally { btn.disabled = false; btn.textContent = '长等终态 /wait'; }
 }
+function renderSamplingRow(t){
+  const probes = (t.probes || []).map(p =>
+    `P${p.probe_id}#${p.pid} ${p.start_ms ?? '—'}→${p.end_ms ?? '—'}ms ` +
+    `槽${p.first_slot ?? '—'}→${p.last_slot ?? '—'}${p.same_slot ? '' : ' ✗'}` +
+    (p.deferred ? '（封口暂缓）' : '')).join('；');
+  const overlap = (t.parallel_exposures || []).map(o =>
+    `P${o.probe_a}∥P${o.probe_b} ${o.overlap_ms}ms`).join('，') || '—';
+  const swapName = t.swap ? t.swap.result_name : t.swap_result_name;
+  const timedOut = swapName === 'ETIMEDOUT';
+  const cls = timedOut ? 'pill fail' : 'pill pass';
+  return `<tr>
+    <td class="wrap">${t.mode || t.swap?.mode || ''}<br><span class="muted">时限 ${t.limit_ms}ms</span></td>
+    <td><span class="${cls}">${swapName}</span></td>
+    <td><b>${t.final_slot}</b></td>
+    <td>${t.bench_received}</td>
+    <td class="wrap">${probes}</td>
+    <td class="wrap">${overlap}</td>
+    <td>${t.passed ? '<span class="pill pass">PASS</span>' : '<span class="pill fail">FAIL</span>'}</td>
+  </tr>`;
+}
+function renderSampling(trials, verdictText){
+  $('sampVerdict').innerHTML = verdictText;
+  let html = `<table><thead><tr>
+    <th>模式/时限</th><th>换片结果</th><th>终槽</th><th>实收</th>
+    <th>逐路 PID · 开收拍 · 首尾槽</th><th>重叠曝光</th><th>判定</th>
+  </tr></thead><tbody>`;
+  for (const t of trials) html += renderSamplingRow(t);
+  html += '</tbody></table>';
+  $('sampTable').innerHTML = html;
+}
+async function runSampAcceptance(){
+  const btn = $('btnSampAcc'); btn.disabled = true; btn.textContent = '运行中…';
+  try {
+    const resp = await fetch('/api/v1/sampling/acceptance');
+    const data = await resp.json();
+    renderSampling(data.trials || [], data.verdict === 'PASS'
+      ? '<span class="pill pass">三连 PASS</span>'
+      : '<span class="pill fail">三连 FAIL</span>');
+    showRaw(data);
+  } catch(e){ showRaw({error: String(e)}); }
+  finally { btn.disabled = false; btn.textContent = '规范三连 /sampling/acceptance'; }
+}
+async function runSampTrial(){
+  const btn = $('btnSamp'); btn.disabled = true; btn.textContent = '运行中…';
+  try {
+    const resp = await fetch('/api/v1/sampling', { method:'POST',
+      headers:{'Content-Type':'application/json'},
+      body: JSON.stringify({ mode: $('sampMode').value,
+        swap_at_ms: Number($('sampAt').value),
+        limit_ms: Number($('sampLimit').value),
+        start_slot: Number($('startSlot').value), step_ms: 200 }) });
+    const data = await resp.json();
+    renderSampling([data.trial], data.ok
+      ? '<span class="pill pass">PASS</span>'
+      : '<span class="pill fail">FAIL</span>');
+    showRaw(data);
+  } catch(e){ showRaw({error: String(e)}); }
+  finally { btn.disabled = false; btn.textContent = '单次试验 /sampling'; }
+}
 $('btnAccept').addEventListener('click', runAcceptance);
 $('btnMatrix').addEventListener('click', runMatrix);
 $('btnJob').addEventListener('click', createJob);
 $('btnPoll').addEventListener('click', pollJob);
 $('btnWait').addEventListener('click', waitJob);
+$('btnSampAcc').addEventListener('click', runSampAcceptance);
+$('btnSamp').addEventListener('click', runSampTrial);
 </script>
 </body>
 </html>
